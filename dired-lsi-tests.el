@@ -27,6 +27,7 @@
 
 (require 'cort)
 (require 'dired-lsi)
+(require 'dired-aux)
 
 (defmacro dired-lsi-tests--with-listing (dir &rest body)
   "Create a Dired listing of temporary directory DIR and run BODY."
