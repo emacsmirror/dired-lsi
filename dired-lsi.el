@@ -1,4 +1,4 @@
-;;; dired-lsi.el --- Add memo to directory and show it in dired  -*- lexical-binding: t; -*-
+;;; dired-lsi.el --- Show directory descriptions in Dired  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2020  Naoya Yamashita
 
@@ -23,7 +23,7 @@
 
 ;;; Commentary:
 
-;; Add memo to directory and show it in dired.
+;; Show directory descriptions in Dired.
 
 ;; To use this package, simply add this to your init.el:
 ;;   (add-hook 'dired-mode-hook 'dired-lsi-mode)
@@ -40,7 +40,7 @@
 (require 'subr-x)
 
 (defgroup dired-lsi nil
-  "Add memo to directory and show it in dired."
+  "Show directory descriptions in Dired."
   :group 'convenience
   :link '(url-link :tag "Github" "https://github.com/conao3/dired-lsi.el"))
 
@@ -53,15 +53,14 @@
   'dired-lsi-create-spacer-fn "1.0.2")
 
 (defcustom dired-lsi-create-spacer-fn #'ignore
-  "Create additional spacer function.
-This variable should be function symbol or lambda function.
-That function called with empty argument and should return string or nil."
+  "Function to return extra indentation for description continuations.
+Call it with no arguments.  It should return a string or nil."
   :group 'dired-lsi
   :type 'function)
 
 (defface dired-lsi-default-face
   '((t (:inherit font-lock-warning-face)))
-  "Default face."
+  "Face for directory descriptions."
   :group 'dired-lsi)
 
 
@@ -69,14 +68,18 @@ That function called with empty argument and should return string or nil."
 
 (defvar dired-lsi-mode)
 
+(defvar-local dired-lsi--listing-tick nil
+  "Character modification tick of the last refreshed listing.")
+
 (defun dired-lsi--add-overlay (pos string)
   "Add overlay to display STRING at POS."
   (let ((ov (make-overlay (1- pos) pos)))
     (overlay-put ov 'dired-lsi-overlay t)
+    (overlay-put ov 'evaporate t)
     (overlay-put ov 'after-string string)))
 
 (defun dired-lsi--overlays-in (beg end)
-  "Get all dired-lsi overlays between BEG to END."
+  "Get all dired-lsi overlays between BEG and END."
   (cl-remove-if-not
    (lambda (ov)
      (overlay-get ov 'dired-lsi-overlay))
@@ -89,60 +92,53 @@ That function called with empty argument and should return string or nil."
     (mapc #'delete-overlay
           (dired-lsi--overlays-in (point-min) (point-max)))))
 
-(defmacro dired-lsi--thread-last-check-empty (&rest forms)
-  "Thread FORMS elements as the last argument of their successor.
-Do `thread-last' and check if it isn't empty at each steps."
-  (declare (indent 1) (debug thread-first))
-  `(catch 'empty
-     (cl-flet ((throw-if-empty
-                (elm)
-                (if (and elm (not (string-empty-p elm)))
-                    elm
-                  (throw 'empty nil))))
-       (thread-last ,(pop forms)
-         ,@(mapcan (lambda (elm) `((throw-if-empty) ,elm)) forms)))))
+(defun dired-lsi--read-description (dir)
+  "Read the description for DIR, returning nil if unavailable."
+  (let ((file (expand-file-name ".description.lsi" dir)))
+    (condition-case nil
+        (when (and (file-regular-p file) (file-readable-p file))
+          (with-temp-buffer
+            (insert-file-contents file)
+            (buffer-string)))
+      (file-error nil))))
 
 (defun dired-lsi--modify-description (desc)
-  "Modify DESC to suit dired buffer.
-If return nil, dired-lsi doesn't show description."
-  (dired-lsi--thread-last-check-empty desc
-    (string-trim-right)
-    (funcall (lambda (elm)
-               (propertize elm 'face 'dired-lsi-default-face)))
-    (concat dired-lsi-separator)
-    (funcall (lambda (elm)
-               (if (not (string-match-p "\n" elm))
-                   elm
-                 (let ((col (save-excursion
-                              (end-of-line)
-                              (current-column)))
-                       (sep (length dired-lsi-separator)))
-                   (replace-regexp-in-string
-                    "\n"
-                    (format "\n%s"
-                            (concat
-                             (funcall dired-lsi-create-spacer-fn)
-                             (make-string (+ sep col) ?\s)))
-                    elm)))))
-    (identity)))                        ; empty check
+  "Format DESC to display at point at the end of a Dired line."
+  (when desc
+    (setq desc (string-trim-right desc))
+    (unless (string-empty-p desc)
+      (when (string-match-p "\n" desc)
+        (setq desc
+              (replace-regexp-in-string
+               "\n" (concat "\n" (funcall dired-lsi-create-spacer-fn)
+                            (make-string (+ (current-column)
+                                            (string-width dired-lsi-separator))
+                                         ?\s))
+               desc t t)))
+      (concat dired-lsi-separator
+              (propertize desc 'face 'dired-lsi-default-face)))))
 
 (defun dired-lsi--refresh ()
-  "Display the icons of files in a dired buffer."
-  (dired-lsi--remove-all-overlays)
-  (save-excursion
-    (goto-char (point-min))
-    (while (not (eobp))
-      (when (dired-move-to-filename nil)
-        (when-let* ((item (dired-get-filename 'relative 'noerror))
-                    (file (expand-file-name ".description.lsi" item))
-                    (desc (when (file-readable-p file)
-                            (with-temp-buffer
-                              (insert-file-contents file)
-                              (buffer-string))))
-                    (desc* (dired-lsi--modify-description desc)))
-          (end-of-line)
-          (dired-lsi--add-overlay (point) desc*)))
-      (forward-line 1))))
+  "Refresh directory descriptions in the current Dired buffer."
+  (save-match-data
+    (save-excursion
+      (save-restriction
+        (widen)
+        (dired-lsi--remove-all-overlays)
+        (goto-char (point-min))
+        (while (not (eobp))
+          (when-let* ((item (dired-get-filename nil 'noerror))
+                      (desc (dired-lsi--read-description item)))
+            (end-of-line)
+            (when-let* ((display (dired-lsi--modify-description desc)))
+              (dired-lsi--add-overlay (point) display)))
+          (forward-line 1))
+        (setq dired-lsi--listing-tick (buffer-chars-modified-tick))))))
+
+(defun dired-lsi--refresh-if-changed ()
+  "Refresh descriptions after a command changes the listing."
+  (unless (eql dired-lsi--listing-tick (buffer-chars-modified-tick))
+    (dired-lsi--refresh)))
 
 
 ;;; Main
@@ -151,23 +147,23 @@ If return nil, dired-lsi doesn't show description."
 
 ;;;###autoload
 (defun dired-lsi-add-description (dir desc)
-  "In dired, add DESC for DIR on this line."
+  "Set the description of directory DIR to DESC.
+Remove the description file when DESC is empty."
   (interactive
-   (let (dir*)
-     (list (setq dir* (dired-get-filename nil 'allow-dir))
-           (let ((file (expand-file-name ".description.lsi" dir*)))
-             (read-string "Description: "
-                          (when (file-readable-p file)
-                            (with-temp-buffer
-                              (insert-file-contents file)
-                              (buffer-string)))
-                          'dired-lsi-description-history)))))
+   (let ((dir (dired-get-filename nil 'allow-dir)))
+     (unless (file-directory-p dir)
+       (user-error "Select a directory to describe"))
+     (list dir (read-string "Description: "
+                            (dired-lsi--read-description dir)
+                            'dired-lsi-description-history))))
   (let ((file (expand-file-name ".description.lsi" dir)))
     (if (string-empty-p desc)
-        (delete-file file)
+        (when (or (file-exists-p file) (file-symlink-p file))
+          (delete-file file))
       (with-temp-file file
         (insert desc))))
-  (dired-lsi--refresh))
+  (when dired-lsi-mode
+    (dired-lsi--refresh)))
 
 ;;;###autoload
 (defun dired-lsi-mkdir-with-description (name desc)
@@ -177,55 +173,40 @@ If return nil, dired-lsi doesn't show description."
          (read-string "Description: " nil 'dired-lsi-description-history)))
   (let ((dir (expand-file-name name)))
     (when (file-exists-p dir)
-      (error "%s is already exists" dir))
+      (user-error "Directory entry already exists: %s" dir))
     (mkdir dir)
-    (dired-lsi-add-description (expand-file-name name) desc)
+    (dired-lsi-add-description dir desc)
     (when (derived-mode-p 'dired-mode)
       (dired-revert))))
 
 
 ;;; Minor-mode
 
-(defun dired-lsi--refresh-advice (fn &rest args)
-  "Advice function for FN with ARGS."
-  (apply fn args)
-  (when dired-lsi-mode
-    (dired-lsi--refresh)))
-
-(defvar dired-lsi-advice-alist
-  '((dired-readin                . dired-lsi--refresh-advice)
-    (dired-revert                . dired-lsi--refresh-advice)
-    (dired-do-create-files       . dired-lsi--refresh-advice)
-    (dired-do-kill-lines         . dired-lsi--refresh-advice)
-    (dired-insert-subdir         . dired-lsi--refresh-advice)
-    (dired-create-directory      . dired-lsi--refresh-advice)
-    (dired-internal-do-deletions . dired-lsi--refresh-advice)
-    (dired-narrow--internal      . dired-lsi--refresh-advice)
-    (dired-hide-details-mode     . dired-lsi--refresh-advice))
-  "Alist of advice and advice functions.")
-
 (defun dired-lsi--setup ()
-  "Setup `dired-lsi'."
-  (when (derived-mode-p 'dired-mode)
-    (setq-local tab-width 1)
-    (pcase-dolist (`(,sym . ,fn) dired-lsi-advice-alist)
-      (advice-add sym :around fn))
-    (dired-lsi--refresh)))
+  "Start displaying descriptions in the current buffer."
+  (add-hook 'dired-after-readin-hook #'dired-lsi--refresh t t)
+  (add-hook 'dired-hide-details-mode-hook #'dired-lsi--refresh t t)
+  (add-hook 'post-command-hook #'dired-lsi--refresh-if-changed nil t)
+  (add-hook 'change-major-mode-hook #'dired-lsi--teardown nil t)
+  (dired-lsi--refresh))
 
 (defun dired-lsi--teardown ()
-  "Functions used as advice when redisplaying buffer."
-  (pcase-dolist (`(,sym . ,fn) dired-lsi-advice-alist)
-    (advice-remove sym fn))
-  (dired-lsi--remove-all-overlays))
+  "Remove descriptions and refresh hooks from the current buffer."
+  (remove-hook 'dired-after-readin-hook #'dired-lsi--refresh t)
+  (remove-hook 'dired-hide-details-mode-hook #'dired-lsi--refresh t)
+  (remove-hook 'post-command-hook #'dired-lsi--refresh-if-changed t)
+  (remove-hook 'change-major-mode-hook #'dired-lsi--teardown t)
+  (dired-lsi--remove-all-overlays)
+  (kill-local-variable 'dired-lsi--listing-tick))
 
 ;;;###autoload
 (define-minor-mode dired-lsi-mode
-  "Display all-the-icons icon for each files in a dired buffer."
+  "Display directory descriptions inline in Dired."
   :lighter " dired-lsi"
-  (when (and (derived-mode-p 'dired-mode) (display-graphic-p))
-    (if dired-lsi-mode
-        (dired-lsi--setup)
-      (dired-lsi--teardown))))
+  (cond
+   ((not dired-lsi-mode) (dired-lsi--teardown))
+   ((derived-mode-p 'dired-mode) (dired-lsi--setup))
+   (t (setq dired-lsi-mode nil))))
 
 (provide 'dired-lsi)
 
